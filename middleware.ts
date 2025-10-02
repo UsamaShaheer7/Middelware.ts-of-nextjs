@@ -1,175 +1,241 @@
 // middleware.ts
-import { NextResponse } from 'next/server'
-import type { NextRequest } from 'next/server'
+import { NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 
-// Route configurations
-const publicRoutes = ['/login', '/register', '/forgot-password', '/']
-const protectedRoutes = ['/dashboard', '/profile', '/settings', '/admin']
-const universalRoutes = ['/api/auth', '/api/public'] // Accessible without full auth
+/**
+ * ==============================
+ * ROUTE CONFIGURATION
+ * ==============================
+ * - public: routes anyone can access (even without being logged in)
+ * - protected: routes that require authentication
+ * - universal: API routes that have special handling (don’t require full auth flow)
+ */
+const ROUTES = {
+  public: ["/login", "/register", "/forgot-password", "/"], 
+  protected: ["/dashboard", "/profile", "/settings", "/admin"],
+  universal: ["/api/auth", "/api/public"],
+};
 
-// Auth API endpoints
+/**
+ * ==============================
+ * AUTH API ENDPOINTS
+ * ==============================
+ * These endpoints handle verifying and refreshing tokens.
+ */
 const AUTH_API = {
-  verify: '/api/auth/verify',
-  refresh: '/api/auth/refresh',
-  logout: '/api/auth/logout'
-}
+  verify: "/api/auth/verify",   // Used to check if accessToken is valid
+  refresh: "/api/auth/refresh", // Used to get new accessToken (and refreshToken optionally)
+};
 
+/**
+ * ==============================
+ * MIDDLEWARE FUNCTION
+ * ==============================
+ * Runs on every request that matches the `config.matcher` below.
+ */
 export async function middleware(request: NextRequest) {
-  const { pathname } = request.nextUrl
-  const token = request.cookies.get('accessToken')?.value
-  const refreshToken = request.cookies.get('refreshToken')?.value
+  const { pathname } = request.nextUrl;
 
-  // Check if current path is public
-  const isPublicRoute = publicRoutes.some(route => 
-    pathname.startsWith(route) || pathname === route
-  )
+  // Extract tokens from cookies
+  const token = request.cookies.get("accessToken")?.value;
+  const refreshToken = request.cookies.get("refreshToken")?.value;
 
-  // Check if current path is protected
-  const isProtectedRoute = protectedRoutes.some(route => 
-    pathname.startsWith(route)
-  )
+  // Route checks
+  const isPublic = matchRoute(pathname, ROUTES.public);
+  const isProtected = matchRoute(pathname, ROUTES.protected);
+  const isUniversal = matchRoute(pathname, ROUTES.universal);
 
-  // Check if current path is universal (API routes that need special handling)
-  const isUniversalRoute = universalRoutes.some(route => 
-    pathname.startsWith(route)
-  )
-
-  // Handle public routes - allow access regardless of auth status
-  if (isPublicRoute) {
-    // If user is authenticated and tries to access login/register, redirect to dashboard
-    if (token && (pathname === '/login' || pathname === '/register')) {
-      return NextResponse.redirect(new URL('/dashboard', request.url))
+  /**
+   * ==============================
+   * PUBLIC ROUTES
+   * ==============================
+   * - Always accessible
+   * - BUT if user is already logged in, prevent them from seeing login/register
+   */
+  if (isPublic) {
+    if (token && ["/login", "/register"].includes(pathname)) {
+      return redirect("/dashboard", request);
     }
-    return NextResponse.next()
+    return NextResponse.next();
   }
 
-  // Handle universal API routes - allow access with special handling
-  if (isUniversalRoute) {
-    return NextResponse.next()
-  }
+  /**
+   * ==============================
+   * UNIVERSAL ROUTES (e.g. auth APIs, public APIs)
+   * ==============================
+   * - Always allowed, no checks
+   */
+  if (isUniversal) return NextResponse.next();
 
-  // Handle protected routes
-  if (isProtectedRoute) {
-    // If no token at all, redirect to login
-    if (!token && !refreshToken) {
-      return redirectToLogin(request)
+  /**
+   * ==============================
+   * PROTECTED ROUTES
+   * ==============================
+   * - Require authentication
+   * - If no tokens → redirect to login
+   * - If access token exists → verify
+   * - If invalid access token but refresh token exists → refresh it
+   * - If refresh fails → redirect to login
+   */
+  if (isProtected) {
+    // No tokens at all → must log in
+    if (!token && !refreshToken) return redirectToLogin(request);
+
+    // Access token exists → verify with API
+    if (token && (await verifyAccessToken(token))) {
+      return NextResponse.next(); // token valid → allow
     }
 
-    // Verify the access token
-    if (token) {
-      const isValid = await verifyAccessToken(token)
-      if (isValid) {
-        return NextResponse.next()
-      }
-    }
-
-    // Try to refresh the token if access token is invalid but refresh token exists
+    // Access token invalid → try refreshing using refresh token
     if (refreshToken) {
-      try {
-        const newTokens = await refreshAccessToken(refreshToken)
-        if (newTokens) {
-          // Create response with new tokens
-          const response = NextResponse.next()
-          
-          // Set new access token
-          response.cookies.set('accessToken', newTokens.accessToken, {
-            httpOnly: true,
-            secure: process.env.NODE_ENV === 'production',
-            sameSite: 'strict',
-            maxAge: 15 * 60 // 15 minutes
-          })
-
-          // Set new refresh token if provided
-          if (newTokens.refreshToken) {
-            response.cookies.set('refreshToken', newTokens.refreshToken, {
-              httpOnly: true,
-              secure: process.env.NODE_ENV === 'production',
-              sameSite: 'strict',
-              maxAge: 7 * 24 * 60 * 60 // 7 days
-            })
-          }
-
-          return response
-        }
-      } catch (error) {
-        console.error('Token refresh failed:', error)
-        return redirectToLogin(request)
+      const newTokens = await refreshAccessToken(refreshToken);
+      if (newTokens) {
+        // Successfully refreshed → set new cookies and continue
+        return setAuthCookies(NextResponse.next(), newTokens);
       }
     }
 
-    // If all auth attempts fail, redirect to login
-    return redirectToLogin(request)
+    // If both access + refresh failed → login required
+    return redirectToLogin(request);
   }
 
-  // For all other routes, allow access
-  return NextResponse.next()
+  /**
+   * ==============================
+   * DEFAULT (fallback)
+   * ==============================
+   * If not public/protected/universal → allow by default
+   */
+  return NextResponse.next();
 }
 
-// Configure which routes the middleware runs on
+/* ======================================================
+   HELPER FUNCTIONS
+   ====================================================== */
+
+/**
+ * Match a route:
+ * - Exact match (`pathname === route`)
+ * - Or prefix match (`pathname.startsWith(route)`)
+ */
+function matchRoute(pathname: string, routes: string[]) {
+  return routes.some((route) => pathname === route || pathname.startsWith(route));
+}
+
+/**
+ * Verify the access token with the backend
+ * - Sends POST to /api/auth/verify
+ * - Returns true if valid, false if not
+ */
+async function verifyAccessToken(token: string) {
+  try {
+    const res = await fetch(getAbsoluteUrl(AUTH_API.verify), {
+      method: "POST",
+      headers: { 
+        "Content-Type": "application/json", 
+        Authorization: `Bearer ${token}` 
+      },
+    });
+    return res.ok; // If status is 200, token is valid
+  } catch {
+    return false; // Any error → treat as invalid
+  }
+}
+
+/**
+ * Refresh the access token using refresh token
+ * - Calls /api/auth/refresh with refreshToken
+ * - Returns { accessToken, refreshToken? } if successful
+ * - Returns null if refresh fails
+ */
+async function refreshAccessToken(refreshToken: string) {
+  try {
+    const res = await fetch(getAbsoluteUrl(AUTH_API.refresh), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ refreshToken }),
+    });
+
+    if (!res.ok) return null; // Refresh failed
+    return res.json();        // New tokens returned
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Set authentication cookies (after refresh or login)
+ * - accessToken: expires in 15 minutes
+ * - refreshToken: expires in 7 days (if returned)
+ */
+function setAuthCookies(response: NextResponse, tokens: { accessToken: string; refreshToken?: string }) {
+  response.cookies.set("accessToken", tokens.accessToken, cookieOptions(15 * 60));
+
+  if (tokens.refreshToken) {
+    response.cookies.set("refreshToken", tokens.refreshToken, cookieOptions(7 * 24 * 60 * 60));
+  }
+
+  return response;
+}
+
+/**
+ * Redirect user to login
+ * - Attaches `from` query param → so we can send them back later
+ * - Deletes both cookies (access + refresh)
+ */
+function redirectToLogin(request: NextRequest) {
+  const url = new URL("/login", request.url);
+  url.searchParams.set("from", request.nextUrl.pathname);
+
+  const response = NextResponse.redirect(url);
+
+  // ✅ Delete cookies cleanly
+  response.cookies.delete("accessToken");
+  response.cookies.delete("refreshToken");
+
+  return response;
+}
+
+/**
+ * Generic redirect helper (used for public route redirect)
+ */
+function redirect(path: string, request: NextRequest) {
+  return NextResponse.redirect(new URL(path, request.url));
+}
+
+/**
+ * Default cookie options for auth cookies
+ * - httpOnly: prevents JS access
+ * - secure: only HTTPS in production
+ * - sameSite: strict → CSRF protection
+ * - maxAge: configurable per cookie
+ */
+function cookieOptions(maxAge: number) {
+  return {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: "strict" as const,
+    maxAge,
+  };
+}
+
+/**
+ * Convert relative API route to absolute URL
+ * - Uses NEXTAUTH_URL if provided
+ * - Falls back to localhost:3000 in dev
+ */
+function getAbsoluteUrl(relativeUrl: string) {
+  return `${process.env.NEXTAUTH_URL || "http://localhost:3000"}${relativeUrl}`;
+}
+
+/**
+ * ==============================
+ * NEXT.JS CONFIG
+ * ==============================
+ * matcher: Defines which requests run through this middleware
+ * - Excludes Next.js internals (_next/static, _next/image, favicon, image files)
+ */
 export const config = {
   matcher: [
-    /*
-     * Match all request paths except for the ones starting with:
-     * - _next/static (static files)
-     * - _next/image (image optimization files)
-     * - favicon.ico (favicon file)
-     * - public folder
-     */
-    '/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)',
+    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
-}
-
-// Helper function to verify access token
-async function verifyAccessToken(token: string): Promise<boolean> {
-  try {
-    const response = await fetch(getAbsoluteUrl(AUTH_API.verify), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${token}`
-      }
-    })
-
-    return response.ok
-  } catch (error) {
-    console.error('Token verification failed:', error)
-    return false
-  }
-}
-
-// Helper function to refresh access token
-async function refreshAccessToken(refreshToken: string): Promise<{ accessToken: string; refreshToken?: string } | null> {
-  try {
-    const response = await fetch(getAbsoluteUrl(AUTH_API.refresh), {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ refreshToken })
-    })
-
-    if (response.ok) {
-      const data = await response.json()
-      return {
-        accessToken: data.accessToken,
-        refreshToken: data.refreshToken // Optional: new refresh token
-      }
-    }
-    return null
-  } catch (error) {
-    console.error('Token refresh failed:', error)
-    return null
-  }
-}
-
-// Helper function to redirect to login
-function redirectToLogin(request: NextRequest) {
-  const loginUrl = new URL('/login', request.url)
-  loginUrl.searchParams.set('from', request.nextUrl.pathname)
-  return NextResponse.redirect(loginUrl)
-}
-
-// Helper function to get absolute URL
-function getAbsoluteUrl(relativeUrl: string): string {
-  return `${process.env.NEXTAUTH_URL || 'http://localhost:3000'}${relativeUrl}`  // this is actualy a base URL from .env file
-}
+};
